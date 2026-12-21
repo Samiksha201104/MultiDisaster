@@ -42,7 +42,7 @@ export default function AssessmentPanel({ onAssessed }) {
     setError('');
     try {
       const body = {
-        region: region || 'Coastal Karnataka',
+        region: region.trim() || 'Coastal Karnataka',
         hazard,
         auto_disburse: autoDisburse,
         lat: parseFloat(lat),
@@ -215,12 +215,10 @@ function ResultView({ data }) {
         <div className="marker" style={{ left: `${markerLeft}%` }} />
       </div>
       <div className="threshold-labels">
-        <span>0</span>
-        <span>LOW (0-25)</span>
-        <span>MODERATE (25-50)</span>
-        <span>HIGH (50-75)</span>
-        <span>SEVERE (75-100)</span>
-        <span>100</span>
+        <span>LOW 0-24.9</span>
+        <span>MODERATE 25-49.9</span>
+        <span>HIGH 50-74.9</span>
+        <span>SEVERE 75-100</span>
       </div>
       <div className="advice">{norm.advice || ''}</div>
       <div className="decision-row">

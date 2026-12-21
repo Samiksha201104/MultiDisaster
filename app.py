@@ -106,7 +106,6 @@ def maybe_disburse(
     report: dict,
     region: str,
     auto: bool,
-    record_on_chain: bool = True,
 ) -> dict:
     """Evaluates risk, optionally writes a real Ethereum transaction, and audits it."""
     hazard, norm = _dominant(report)
@@ -114,7 +113,7 @@ def maybe_disburse(
 
     with lock:
         if ethereum.enabled:
-            if auto and record_on_chain:
+            if auto:
                 decision = ethereum.execute_disbursal(
                     assessment_id=assessment_id,
                     region=region,
@@ -126,13 +125,6 @@ def maybe_disburse(
                 decision = {
                     "status": "held",
                     "reason": "manual review (auto-disburse off)",
-                    "amount": 0,
-                    "on_chain": False,
-                }
-            else:
-                decision = {
-                    "status": "held",
-                    "reason": "monitoring-only assessment; not sent on-chain",
                     "amount": 0,
                     "on_chain": False,
                 }
@@ -161,6 +153,7 @@ def maybe_disburse(
                 "amount": decision["amount"],
                 "treasury_after": treasury_snapshot()["treasury"],
                 "contract": "ReliefFund.sol",
+                "origin": "user_assessment",
             }
             add_ethereum_metadata(tx, decision)
             block = chain.append(tx)
@@ -173,6 +166,7 @@ def maybe_disburse(
                 "risk_score": norm["risk_score"],
                 "risk_category": norm["risk_category"],
                 "decision": decision.get("reason"),
+                "origin": "user_assessment",
             }
             add_ethereum_metadata(tx, decision)
             block = chain.append(tx)
@@ -198,7 +192,10 @@ def maybe_disburse(
 
 @app.get("/")
 def index():
-    return FileResponse(STATIC / "index.html")
+    return FileResponse(
+        STATIC / "index.html",
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+    )
 
 
 @app.get("/api/state")
@@ -210,7 +207,7 @@ def state():
         "treasury": treasury_snapshot(),
         "ethereum": ethereum.status(),
         "chain": chain.verify(),
-        "ledger": chain.recent(40),
+        "ledger": chain.recent_fund_transactions(40),
         "events": list(events)[:30],
         "objectives": [
             "Real-Time Monitoring",
@@ -228,6 +225,48 @@ def contract_source():
         **treasury_snapshot(),
         "ethereum": ethereum.status(),
     }
+
+
+@app.get("/api/analytics")
+def analytics():
+    model_info = {
+        "flood": {
+            "name": "Flood risk classifier",
+            "target": "Flood vs. no flood",
+            "inference_note": "Metrics are for the trained flood stacking classifier.",
+        },
+        "cyclone": {
+            "name": "Cyclone severity classifier",
+            "target": "Severe vs. non-severe storm",
+            "inference_note": (
+                "Metrics evaluate the severity classifier only. The displayed "
+                "cyclone risk also uses historical monthly occurrence rates."
+            ),
+        },
+        "earthquake": {
+            "name": "Earthquake next-year classifier",
+            "target": "At least one magnitude 5.0+ event in the next calendar year",
+            "inference_note": (
+                "Uses only the previous three complete calendar years and is "
+                "evaluated on later years. The model ties a region-specific "
+                "historical-rate baseline on this dataset, so improvement over "
+                "that simple baseline is not demonstrated. Current dashboard "
+                "assessments still use monthly historical rules."
+            ),
+        },
+    }
+    models = []
+    for hazard, engine in adapter.system.engines.items():
+        details = model_info[hazard]
+        metrics = dict(engine.metrics_)
+        if "evaluation_years" in metrics:
+            metrics["evaluation_years"] = [int(year) for year in metrics["evaluation_years"]]
+        models.append({
+            "hazard": hazard,
+            **details,
+            "metrics": metrics,
+        })
+    return {"transactions": chain.project_activity(), "models": models}
 
 
 @app.post("/api/assess")
@@ -261,8 +300,24 @@ def assess(body: AssessIn):
         if payload["rainfall"] is None:
             payload["rainfall"] = {"JUN": 280, "JUL": 420, "AUG": 310}
         report = adapter.combined(payload)
-    allocation = maybe_disburse(report, body.region, body.auto_disburse)
-    return {"report": report, "allocation": allocation, "location": {"lat": body.lat, "lon": body.lon, "region": body.region}}
+    dominant_hazard, _ = _dominant(report)
+    if dominant_hazard == "cyclone":
+        disbursal_region = f"Coordinates ({body.lat:g}, {body.lon:g})"
+    elif dominant_hazard == "earthquake":
+        disbursal_region = body.eq_region or "Northeast India"
+    else:
+        disbursal_region = body.region.strip() or "Coastal Karnataka"
+
+    allocation = maybe_disburse(report, disbursal_region, body.auto_disburse)
+    return {
+        "report": report,
+        "allocation": allocation,
+        "location": {
+            "lat": body.lat,
+            "lon": body.lon,
+            "region": disbursal_region,
+        },
+    }
 
 
 @app.post("/api/deposit")
@@ -365,7 +420,6 @@ def _monitor_loop() -> None:
                 e = adapter.earthquake(12, "Andaman & Nicobar Islands")
             report = {"earthquake": e, "overall_regional_risk_index": e["risk_score"],
                       "overall_regional_risk_category": e.get("risk_category") or e.get("risk_level")}
-        maybe_disburse(report,site["name"],auto=True,record_on_chain=False)
         publish({
             "kind": "monitor",
             "site": site,

@@ -34,7 +34,14 @@ from sklearn.ensemble import (
 )
 from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import StandardScaler
-from sklearn.metrics import classification_report, roc_auc_score, confusion_matrix
+from sklearn.metrics import (
+    accuracy_score,
+    balanced_accuracy_score,
+    brier_score_loss,
+    classification_report,
+    confusion_matrix,
+    roc_auc_score,
+)
 from imblearn.over_sampling import SMOTE
 from imblearn.pipeline import Pipeline as ImbPipeline
 import xgboost as xgb
@@ -141,6 +148,9 @@ class DisasterRiskEngine(ABC):
             "confusion_matrix": confusion_matrix(yte, pred).tolist(),
             "n_train": len(Xtr),
             "n_test": len(Xte),
+            "test_size": test_size,
+            "random_state": RANDOM_STATE,
+            "validation": "stratified hold-out",
         }
         print(f"\n[{self.hazard_name.upper()}] Stacking ensemble trained on "
               f"{len(Xtr)} samples, tested on {len(Xte)}.")
@@ -162,7 +172,11 @@ class DisasterRiskEngine(ABC):
 
     def save(self):
         path = MODEL_DIR / f"{self.hazard_name}_model.joblib"
-        joblib.dump({"pipeline": self.pipeline, "features": self.feature_columns}, path)
+        joblib.dump({
+            "pipeline": self.pipeline,
+            "features": self.feature_columns,
+            "metrics": self.metrics_,
+        }, path)
         print(f"Saved {self.hazard_name} model -> {path}")
 
     def load(self):
@@ -170,6 +184,7 @@ class DisasterRiskEngine(ABC):
         payload = joblib.load(path)
         self.pipeline = payload["pipeline"]
         self.feature_columns = payload["features"]
+        self.metrics_ = payload.get("metrics", {})
 
 
 # ==============================================================================
@@ -482,6 +497,230 @@ class EarthquakeRiskEngine(DisasterRiskEngine):
         super().__init__()
         self._historical_data = None
         self._region_mapping = None
+        self._target_years = None
+        self.training_regions = []
+        self._region_feature_columns = []
+
+    def load_and_engineer(self, path):
+        """Build next-year targets from lagged, prior-year regional observations."""
+        df = pd.read_csv(path)
+        df = df[df["type"] == "earthquake"].copy()
+        df["time"] = pd.to_datetime(df["time"], errors="coerce")
+        df = df.dropna(subset=["time", "latitude", "longitude", "mag"])
+        df["state"] = self._add_state_column(df)["state"]
+        df = df[df["state"] != "Other"].copy()
+        self._historical_data = df
+
+        if df.empty:
+            raise ValueError("No earthquake records map to supported Indian regions.")
+
+        first_year = int(df["time"].dt.year.min())
+        last_time = df["time"].max()
+        first_complete_year = first_year + int(df["time"].min().month > 1)
+        last_complete_year = int(last_time.year) - int(last_time.month < 12)
+        if last_complete_year - first_complete_year < 4:
+            raise ValueError("Earthquake history is too short for lagged temporal validation.")
+
+        df["year"] = df["time"].dt.year
+        df["significant_event"] = (df["mag"] >= 5.0).astype(int)
+        annual = df.groupby(["state", "year"]).agg(
+            event_count=("mag", "size"),
+            max_mag=("mag", "max"),
+            mean_mag=("mag", "mean"),
+            significant_count=("significant_event", "sum"),
+        )
+
+        observed_regions = sorted(df["state"].unique())
+        region_counts = df["state"].value_counts()
+        self.training_regions = [
+            region for region in observed_regions if region_counts[region] >= 10
+        ]
+        if len(self.training_regions) < 2:
+            raise ValueError("Not enough earthquake records across regions to train.")
+
+        years = range(first_complete_year, last_complete_year + 1)
+        panel_index = pd.MultiIndex.from_product(
+            [self.training_regions, years], names=["state", "year"]
+        )
+        panel = annual.reindex(panel_index).reset_index()
+        panel[["event_count", "max_mag", "mean_mag", "significant_count"]] = (
+            panel[["event_count", "max_mag", "mean_mag", "significant_count"]].fillna(0)
+        )
+
+        feature_rows = []
+        targets = []
+        target_years = []
+        for region in self.training_regions:
+            region_panel = panel[panel["state"] == region].sort_values("year").reset_index(drop=True)
+            for idx in range(3, len(region_panel)):
+                previous = region_panel.iloc[idx - 3:idx]
+                previous_year = previous.iloc[-1]
+                feature_rows.append({
+                    "event_count_previous_year": previous_year["event_count"],
+                    "significant_count_previous_year": previous_year["significant_count"],
+                    "max_magnitude_previous_year": previous_year["max_mag"],
+                    "event_count_previous_3_years": previous["event_count"].sum(),
+                    "significant_events_previous_3_years": previous["significant_count"].sum(),
+                    "max_magnitude_previous_3_years": previous["max_mag"].max(),
+                    "mean_magnitude_previous_3_years": (
+                        previous.loc[previous["event_count"] > 0, "mean_mag"].mean()
+                    ),
+                })
+                targets.append(int(region_panel.iloc[idx]["significant_count"] > 0))
+                target_years.append(int(region_panel.iloc[idx]["year"]))
+
+        X = pd.DataFrame(feature_rows).fillna(0)
+        region_dummies = pd.get_dummies(
+            pd.Series(
+                [region for region in self.training_regions
+                 for _ in range(len(years) - 3)],
+                name="region",
+            ),
+            prefix="region",
+            dtype=float,
+        )
+        self._region_feature_columns = list(region_dummies.columns)
+        X = pd.concat([X, region_dummies.reset_index(drop=True)], axis=1)
+        self._target_years = pd.Series(target_years, index=X.index, name="target_year")
+        self._region_mapping = panel
+        return X, pd.Series(targets, index=X.index, name="significant_next_year")
+
+    def train(self, path, **kwargs):
+        X, y = self.load_and_engineer(path)
+        self.feature_columns = list(X.columns)
+        target_years = self._target_years
+        evaluation_years = [int(year) for year in sorted(target_years.unique())[-6:]]
+        oof_actual = []
+        oof_predicted = []
+        oof_probabilities = []
+        baseline_predicted = []
+        regional_baseline_predicted = []
+        regional_baseline_probabilities = []
+
+        for year in evaluation_years:
+            train_mask = target_years < year
+            test_mask = target_years == year
+            X_train, y_train = X.loc[train_mask], y.loc[train_mask]
+            X_test, y_test = X.loc[test_mask], y.loc[test_mask]
+            if y_train.nunique() < 2 or y_test.empty:
+                continue
+
+            fold_model = RandomForestClassifier(
+                n_estimators=400,
+                max_depth=4,
+                min_samples_leaf=2,
+                class_weight="balanced_subsample",
+                random_state=RANDOM_STATE,
+                n_jobs=-1,
+            )
+            fold_model.fit(X_train, y_train)
+            oof_actual.extend(y_test.tolist())
+            oof_predicted.extend(fold_model.predict(X_test).tolist())
+            oof_probabilities.extend(fold_model.predict_proba(X_test)[:, 1].tolist())
+            majority_class = int(y_train.mean() >= 0.5)
+            baseline_predicted.extend([majority_class] * len(y_test))
+            train_regions = X_train[self._region_feature_columns].idxmax(axis=1)
+            test_regions = X_test[self._region_feature_columns].idxmax(axis=1)
+            regional_rates = y_train.groupby(train_regions).mean()
+            fold_baseline_probabilities = [
+                float(regional_rates.get(region, y_train.mean()))
+                for region in test_regions
+            ]
+            regional_baseline_probabilities.extend(fold_baseline_probabilities)
+            regional_baseline_predicted.extend([
+                int(probability >= 0.5)
+                for probability in fold_baseline_probabilities
+            ])
+
+        if not oof_actual or len(set(oof_actual)) < 2:
+            raise ValueError("Not enough positive and negative future-year cases to validate the earthquake model.")
+
+        self.pipeline = RandomForestClassifier(
+            n_estimators=400,
+            max_depth=4,
+            min_samples_leaf=2,
+            class_weight="balanced_subsample",
+            random_state=RANDOM_STATE,
+            n_jobs=-1,
+        )
+        self.pipeline.fit(X, y)
+
+        report = classification_report(
+            oof_actual,
+            oof_predicted,
+            labels=[0, 1],
+            output_dict=True,
+            zero_division=0,
+        )
+        baseline_report = classification_report(
+            oof_actual,
+            baseline_predicted,
+            labels=[0, 1],
+            output_dict=True,
+            zero_division=0,
+        )
+        regional_baseline_report = classification_report(
+            oof_actual,
+            regional_baseline_predicted,
+            labels=[0, 1],
+            output_dict=True,
+            zero_division=0,
+        )
+        regional_baseline_accuracy = accuracy_score(
+            oof_actual, regional_baseline_predicted
+        )
+        self.metrics_ = {
+            "report": report,
+            "roc_auc": roc_auc_score(oof_actual, oof_probabilities),
+            "brier_score": brier_score_loss(oof_actual, oof_probabilities),
+            "balanced_accuracy": balanced_accuracy_score(oof_actual, oof_predicted),
+            "confusion_matrix": confusion_matrix(oof_actual, oof_predicted, labels=[0, 1]).tolist(),
+            "n_train": len(X),
+            "n_test": len(oof_actual),
+            "n_evaluation_years": len(evaluation_years),
+            "evaluation_years": evaluation_years,
+            "training_regions": self.training_regions,
+            "target_definition": "At least one M5.0+ event in the target calendar year",
+            "feature_window": "Previous three complete calendar years only",
+            "validation": "Expanding-window, out-of-time validation",
+            "baseline": {
+                "name": "Training-fold majority class",
+                "accuracy": accuracy_score(oof_actual, baseline_predicted),
+                "weighted_f1": baseline_report["weighted avg"]["f1-score"],
+                "confusion_matrix": confusion_matrix(
+                    oof_actual, baseline_predicted, labels=[0, 1]
+                ).tolist(),
+            },
+            "regional_baseline": {
+                "name": "Region-specific historical event rate",
+                "accuracy": regional_baseline_accuracy,
+                "weighted_f1": regional_baseline_report["weighted avg"]["f1-score"],
+                "brier_score": brier_score_loss(
+                    oof_actual, regional_baseline_probabilities
+                ),
+                "confusion_matrix": confusion_matrix(
+                    oof_actual, regional_baseline_predicted, labels=[0, 1]
+                ).tolist(),
+            },
+        }
+        print(
+            f"\n[EARTHQUAKE] Next-year M5.0+ forecast trained on {len(X)} "
+            f"region-years; evaluated out-of-time on {len(oof_actual)} cases "
+            f"across {len(evaluation_years)} years ({evaluation_years[0]}-{evaluation_years[-1]})."
+        )
+        print(classification_report(oof_actual, oof_predicted, labels=[0, 1], zero_division=0))
+        print(f"ROC-AUC: {self.metrics_['roc_auc']:.3f}")
+        print(f"Brier score: {self.metrics_['brier_score']:.3f} (lower is better)")
+        print(
+            f"Majority baseline accuracy: {self.metrics_['baseline']['accuracy']:.3f}; "
+            f"weighted F1: {self.metrics_['baseline']['weighted_f1']:.3f}"
+        )
+        print(
+            f"Region-history baseline accuracy: {self.metrics_['regional_baseline']['accuracy']:.3f}; "
+            f"weighted F1: {self.metrics_['regional_baseline']['weighted_f1']:.3f}; "
+            f"Brier score: {self.metrics_['regional_baseline']['brier_score']:.3f}"
+        )
+        return self.metrics_
 
     def _get_indian_state(self, lat, lon):
         """Map coordinates to Indian regions."""
@@ -505,65 +744,6 @@ class EarthquakeRiskEngine(DisasterRiskEngine):
     def _add_state_column(self, df):
         df['state'] = df.apply(lambda row: self._get_indian_state(row['latitude'], row['longitude']), axis=1)
         return df
-
-    def load_and_engineer(self, path):
-        """Load earthquake data and prepare for training."""
-        df = pd.read_csv(path)
-        df = df[df["type"] == "earthquake"].copy()
-        df['time'] = pd.to_datetime(df['time'])
-        
-        # Add state/region column
-        df = self._add_state_column(df)
-        
-        # Filter for India region
-        df = df[df['state'] != 'Other']
-        
-        # Store for later use
-        self._historical_data = df
-        
-        # For the stacking model, we need to create features
-        # We'll use yearly aggregated features for training
-        df['year'] = df['time'].dt.year
-        df['month'] = df['time'].dt.month
-        
-        # Aggregate by region and year
-        agg = df.groupby(['state', 'year']).agg(
-            event_count=('mag', 'count'),
-            max_mag=('mag', 'max'),
-            mean_mag=('mag', 'mean'),
-            mean_depth=('depth', 'mean')
-        ).reset_index()
-        
-        # Get the most active months for each region
-        monthly_agg = df.groupby(['state', 'month']).agg(
-            month_count=('mag', 'count'),
-            month_max_mag=('mag', 'max'),
-            month_mean_mag=('mag', 'mean')
-        ).reset_index()
-        
-        # Merge monthly averages into yearly data
-        # This is a simplified approach - for a real model we'd want more features
-        agg['avg_monthly_count'] = agg['state'].map(
-            monthly_agg.groupby('state')['month_count'].mean()
-        )
-        
-        # Create target: Was there a significant earthquake (>=5.0) in the region this year?
-        significant = df[df['mag'] >= 5.0]
-        sig_by_region_year = significant.groupby(['state', 'year']).size().reset_index(name='sig_count')
-        
-        agg = agg.merge(sig_by_region_year, on=['state', 'year'], how='left')
-        agg['sig_count'] = agg['sig_count'].fillna(0)
-        agg['SIGNIFICANT'] = (agg['sig_count'] > 0).astype(int)
-        
-        # Features for the model
-        feature_cols = ['event_count', 'max_mag', 'mean_mag', 'mean_depth', 'avg_monthly_count']
-        X = agg[feature_cols].fillna(0)
-        y = agg['SIGNIFICANT']
-        
-        # Store region names for later reference
-        self._region_mapping = agg[['state'] + feature_cols + ['SIGNIFICANT']].copy()
-        
-        return X, y
 
     def get_top_regions(self, df=None, top_n=5):
         """Get the top N most earthquake-prone regions in India."""
@@ -811,7 +991,28 @@ class GoogleWeatherNowcast:
             else self.DEFAULT_FLOOD_THRESHOLD_MM
         )
 
+    @staticmethod
+    def _precipitation_quantity(part: dict) -> float:
+        precipitation = part.get("precipitation", {})
+        qpf = precipitation.get("qpf", {})
+        quantity = qpf.get("quantity")
+        if quantity is None:
+            quantity = precipitation.get("quantity")
+        if quantity is None:
+            return 0.0
+
+        quantity = float(quantity)
+        unit = str(qpf.get("unit", precipitation.get("unit", "MILLIMETERS"))).upper()
+        if unit in {"INCHES", "INCH"}:
+            return quantity * 25.4
+        if unit in {"CENTIMETERS", "CM"}:
+            return quantity * 10.0
+        return quantity
+
     def fetch_10day_precip_forecast(self, lat: float, lon: float) -> list:
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            raise ValueError("Latitude or longitude is outside its valid range")
+
         params = {
             "key": self.api_key,
             "location.latitude": lat,
@@ -822,14 +1023,16 @@ class GoogleWeatherNowcast:
         resp.raise_for_status()
         data = resp.json()
 
+        forecast_days = data.get("forecastDays")
+        if not isinstance(forecast_days, list):
+            raise ValueError("Google Weather API returned no forecast days")
+
         daily_precip = []
-        for day in data.get("forecastDays", []):
+        for day in forecast_days:
             mm_today = 0.0
             for part_key in ("daytimeForecast", "nighttimeForecast"):
                 part = day.get(part_key, {})
-                qty = part.get("precipitation", {}).get("qpf", {}).get("quantity")
-                if qty is not None:
-                    mm_today += float(qty)
+                mm_today += self._precipitation_quantity(part)
             daily_precip.append(mm_today)
         return daily_precip
 

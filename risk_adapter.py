@@ -125,13 +125,21 @@ class RiskAdapter:
     def normalize(self, hazard_report: dict, hazard_name: str) -> dict:
         if not hazard_report:
             return {"risk_score": 0.0, "risk_category": "LOW", "advice": ""}
-        score = float(hazard_report.get("risk_score", 0.0) or 0.0)
-        category = str(
+        score = max(0.0, min(float(hazard_report.get("risk_score", 0.0) or 0.0), 100.0))
+        reported_category = str(
             hazard_report.get("risk_category")
             or hazard_report.get("risk_level")
             or "LOW"
         ).upper()
+        score_band = _risk_category(score / 100)
+        category = (
+            reported_category
+            if reported_category in {"ERROR", "INSUFFICIENT_DATA"}
+            else score_band["risk_category"]
+        )
         advice = hazard_report.get("advice") or hazard_report.get("recommendation") or ""
+        if reported_category != category and category not in {"ERROR", "INSUFFICIENT_DATA"}:
+            advice = score_band["advice"]
         return {"risk_score": score, "risk_category": category, "advice": advice}
 
     # ------------------------------------------------------------------ #
@@ -173,6 +181,9 @@ class RiskAdapter:
                 "error": "GOOGLE_MAPS_API_KEY is not configured on the server. "
                          "Add it to your .env file to enable the live nowcast.",
             }
+
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            return {"error": "Latitude and longitude must be valid coordinates."}
 
         if self.system.nowcast is None:
             try:

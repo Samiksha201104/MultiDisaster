@@ -41,12 +41,17 @@ export default function Ledger({ blocks, chainInfo, onVerify, onDeposit }) {
   const [verifying, setVerifying] = useState(false);
   const [depositing, setDepositing] = useState(false);
 
-  const ordered = [...blocks].reverse(); // oldest -> newest, left to right
+  const ordered = blocks
+    .filter((block) =>
+      block.tx?.type === 'DEPOSIT' ||
+      (block.tx?.type === 'DISBURSE' && block.tx.origin === 'user_assessment')
+    )
+    .reverse(); // oldest -> newest, left to right
 
   useEffect(() => {
     const el = scrollRef.current;
     if (el) el.scrollLeft = el.scrollWidth;
-  }, [blocks.length]);
+  }, [ordered.length]);
 
   async function handleVerify() {
     setVerifying(true);
@@ -81,37 +86,41 @@ export default function Ledger({ blocks, chainInfo, onVerify, onDeposit }) {
       </div>
       <div className="panel-body">
         <div className="chain-scroll" ref={scrollRef}>
-          {ordered.map((b, i) => (
-            <React.Fragment key={b.hash}>
-              {i > 0 && <div className="connector">&rarr;</div>}
-              <div className={`block type-${b.tx?.type || 'GENESIS'}`}>
-                <div className="b-idx">#{b.index}</div>
-                <div className="b-type">{b.tx?.type || 'BLOCK'}</div>
-                <div className="b-detail">
-                  {blockDetail(b.tx)}
+          {ordered.length === 0 ? (
+            <div className="feed-empty">No deposits or fund disbursals have been recorded yet.</div>
+          ) : (
+            ordered.map((b, i) => (
+              <React.Fragment key={b.hash}>
+                {i > 0 && <div className="connector">&rarr;</div>}
+                <div className={`block type-${b.tx.type}`}>
+                  <div className="b-idx">#{b.index}</div>
+                  <div className="b-type">{b.tx.type}</div>
+                  <div className="b-detail">
+                    {blockDetail(b.tx)}
 
-                  {b.tx?.ethereum_tx_hash && (
-                    <>
-                      <br />
-                      <a
-                        href={b.tx.explorer_url}
-                        target="_blank"
-                        rel="noreferrer"
-                        title={b.tx.ethereum_tx_hash}
-                      >
-                        View transaction on Sepolia Etherscan
-                      </a>
-                      <br />
-                      Block: {b.tx.ethereum_block_number}
-                    </>
-                  )}
+                    {b.tx.ethereum_tx_hash && (
+                      <>
+                        <br />
+                        <a
+                          href={b.tx.explorer_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          title={b.tx.ethereum_tx_hash}
+                        >
+                          View transaction on Sepolia Etherscan
+                        </a>
+                        <br />
+                        Block: {b.tx.ethereum_block_number}
+                      </>
+                    )}
+                  </div>
+                  <div className="b-hash" title={b.hash}>
+                    {b.hash.slice(0, 10)}&hellip;{b.hash.slice(-6)}
+                  </div>
                 </div>
-                <div className="b-hash" title={b.hash}>
-                  {b.hash.slice(0, 10)}&hellip;{b.hash.slice(-6)}
-                </div>
-              </div>
-            </React.Fragment>
-          ))}
+              </React.Fragment>
+            ))
+          )}
         </div>
         <div className="deposit-row">
           <input

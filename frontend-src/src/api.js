@@ -17,6 +17,7 @@ async function asJson(res) {
 
 export const api = {
   getState: () => fetch('/api/state').then(asJson),
+  getAnalytics: () => fetch('/api/analytics').then(asJson),
   getContract: () => fetch('/api/contract').then(asJson),
   verify: () => fetch('/api/verify').then(asJson),
   assess: (body) =>

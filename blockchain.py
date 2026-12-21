@@ -87,3 +87,27 @@ class ReliefChain:
     def recent(self, n: int = 50) -> list[dict[str, Any]]:
         with self._lock:
             return list(reversed(self.blocks[-n:]))
+
+    def recent_fund_transactions(self, n: int = 40) -> list[dict[str, Any]]:
+        with self._lock:
+            transactions = (
+                block for block in reversed(self.blocks)
+                if block.get("tx", {}).get("type") == "DEPOSIT"
+                or (
+                    block.get("tx", {}).get("type") == "DISBURSE"
+                    and block["tx"].get("origin") == "user_assessment"
+                )
+            )
+            return list(transactions)[:n]
+
+    def project_activity(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [
+                {"timestamp": block["timestamp"], **block.get("tx", {})}
+                for block in self.blocks
+                if block.get("tx", {}).get("type") == "DEPOSIT"
+                or (
+                    block.get("tx", {}).get("type") in {"ASSESS", "DISBURSE"}
+                    and block["tx"].get("origin") == "user_assessment"
+                )
+            ]

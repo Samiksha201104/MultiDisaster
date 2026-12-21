@@ -106,6 +106,23 @@ header.command-bar{
 .panel-head h2 .n{color: var(--accent);}
 .panel-body{padding: 20px;}
 
+.graphs-toggle-row{display:flex; align-items:center; justify-content:space-between; gap:16px; margin: -20px 0 32px; padding: 14px 0; border-bottom:1px solid var(--border);}
+.graphs-toggle-row div{display:grid; gap:2px;}
+.graphs-toggle-row strong{font-size:13px; color:var(--text);}
+.graphs-toggle-row span{font-size:11px; color:var(--text-dim);}
+.graphs-toggle-row .btn-ghost{white-space:nowrap; padding:10px 16px; color:var(--primary); border-color:var(--primary);}
+.graphs-panel{margin-bottom:32px;}
+.graph-note{font-size:10px; color:var(--text-faint);}
+.graphs-grid{display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:16px;}
+.graph-card{min-width:0; border:1px solid var(--border-soft); border-radius:5px; padding:16px;}
+.graph-card h3{margin:0 0 3px; font-size:13px; color:var(--text); font-weight:700;}
+.graph-card p{margin:0 0 12px; font-size:10px; color:var(--text-dim); line-height:1.5;}
+.graph-chart{height:260px; width:100%; font-family:var(--mono); font-size:10px;}
+.graph-card-wide{grid-column:1 / -1;}
+.graph-chart-wide{height:280px;}
+.graph-empty,.graph-loading{display:flex; min-height:180px; align-items:center; justify-content:center; padding:20px; color:var(--text-faint); font-size:12px; text-align:center; background:var(--panel-raised); border-radius:4px;}
+.graph-error{grid-column:1 / -1; margin:0;}
+
 /* ---------- Hazard tabs ---------- */
 .tabs{display: flex; gap: 8px; margin-bottom: 16px; flex-wrap: wrap;}
 .tab{
@@ -184,12 +201,7 @@ header.command-bar{
   position: absolute; top: -4px; width: 2px; height: 20px; background: var(--primary);
   box-shadow: 0 0 6px rgba(45, 90, 61, 0.8); transition: left .3s ease; transform: translateX(-50%);
 }
-.threshold-labels{display: flex; justify-content: space-between; font-family: var(--mono); font-size: 10px; font-weight: 500; color: var(--text-dim); margin-bottom: 14px; padding: 0 2px;}
-.threshold-labels span:nth-child(1){flex: 0 0 12%; text-align: left;}
-.threshold-labels span:nth-child(2){flex: 0 0 24%; text-align: center;}
-.threshold-labels span:nth-child(3){flex: 0 0 24%; text-align: center;}
-.threshold-labels span:nth-child(4){flex: 0 0 24%; text-align: center;}
-.threshold-labels span:nth-child(5){flex: 0 0 12%; text-align: right;}
+.threshold-labels{display: grid; grid-template-columns: repeat(4, 1fr); font-family: var(--mono); font-size: clamp(7px, 1.8vw, 10px); font-weight: 500; color: var(--text-dim); margin-bottom: 14px; text-align: center;}
 
 .advice{font-size: 13px; color: var(--text); margin-bottom: 16px; line-height: 1.6;}
 .decision-row{
@@ -230,6 +242,8 @@ header.command-bar{
 .watch-grid{display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px;}
 @media (max-width: 980px){ .watch-grid{grid-template-columns: repeat(2, 1fr);} }
 @media (max-width: 560px){ .watch-grid{grid-template-columns: 1fr;} }
+@media (max-width: 760px){ .graphs-grid{grid-template-columns:1fr;} .graph-card-wide{grid-column:auto;} .graph-note{display:none;} }
+@media (max-width: 560px){ .graphs-toggle-row{margin-top:-16px; align-items:flex-start;} .graphs-toggle-row span{max-width:220px;} .graph-card{padding:12px;} .graph-chart{height:230px;} }
 .watch-card{
   background: var(--panel-sunken); border: 1px solid var(--border); border-radius: 8px; padding: 12px;
   position: relative; overflow: hidden; transition: border-color .5s;
